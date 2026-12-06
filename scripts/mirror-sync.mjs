@@ -1,0 +1,197 @@
+// Nightly copy of the city datasets in lib/mirror.js into Cloudflare R2 (speed plan step 3, 2026-12-05).
+//
+//   node scripts/mirror-sync.mjs [--full] [--only rbx6-tga4,w9ak-ipjd] [--work <dir>]
+//
+// Needs R2_ACCOUNT_ID, R2_BUCKET, R2_SYNC_ACCESS_KEY_ID, R2_SYNC_SECRET_ACCESS_KEY; SOCRATA_SYNC_APP_TOKEN if set
+// (without one the city throttles harder, so pages are fetched one at a time with retries).
+// Each dataset is downloaded from the same /resource/<id>.json endpoint the site queries (with :id and :updated_at), so
+// mirrored rows are byte-for-byte what a live query returns. A dataset is refreshed in full when it has no copy yet,
+// on --full (the weekly run, which also clears rows the city deleted), or when the city republished it (most rows
+// changed); otherwise only rows changed since the last run are merged into their shards. The manifest is written last,
+// and the site only uses a dataset whose copy matched the city's row count.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import crypto from "node:crypto";
+import readline from "node:readline";
+import { r2Client } from "../lib/r2.js";
+import { MIRROR_DATASETS, MIRROR_PREFIX, normKey, shardOf, shardPath } from "../lib/mirror.js";
+
+const SODA = "https://data.cityofnewyork.us";
+const args = process.argv.slice(2);
+const FULL = args.includes("--full");
+const HEAVY_WEEKLY = (process.env.MIRROR_HEAVY || "nightly") === "weekly";
+const ONLY = args.includes("--only") ? args[args.indexOf("--only") + 1].split(",") : null;
+const WORK = args.includes("--work") ? args[args.indexOf("--work") + 1] : fs.mkdtempSync(path.join(os.tmpdir(), "wgu-mirror-"));
+fs.mkdirSync(WORK, { recursive: true });
+const PAGE = 50000, TARGET_SHARD_BYTES = 2 * 1024 * 1024, MAX_SHARDS = 1024;
+const r2 = r2Client("sync");
+if (!r2) { console.error("R2 keys missing"); process.exit(1); }
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+
+async function getJSON(url, tries = 8) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const headers = { accept: "application/json", "user-agent": "Mozilla/5.0 (whats-going-up mirror sync)" };
+      if (process.env.SOCRATA_SYNC_APP_TOKEN) headers["X-App-Token"] = process.env.SOCRATA_SYNC_APP_TOKEN;
+      const r = await fetch(url, { headers, signal: AbortSignal.timeout(300000) });
+      const t = await r.text();
+      if (r.ok) return JSON.parse(t);
+      last = new Error(`${r.status} ${t.slice(0, 160)}`);
+      if (r.status < 500 && r.status !== 429 && !/service-unavailable/.test(t)) break;
+    } catch (e) { last = e; }
+    await new Promise((res) => setTimeout(res, Math.min(60000, 3000 * 2 ** i)));
+  }
+  throw last;
+}
+const q = (ds, params) => `${SODA}/resource/${ds}.json?` + new URLSearchParams(params).toString();
+const count = async (ds, where) => +(await getJSON(q(ds, { $select: "count(*) AS n", ...(where ? { $where: where } : {}) })))[0].n;
+
+// Pages through rows (in :id order) and hands each page to fn.
+async function download(ds, where, fn) {
+  let last = null, n = 0;
+  for (;;) {
+    const w = [where, last && `:id > '${last}'`].filter(Boolean).join(" AND ");
+    const rows = await getJSON(q(ds, { $select: ":*,*", $order: ":id", $limit: PAGE, ...(w ? { $where: w } : {}) }));
+    if (!rows.length) break;
+    await fn(rows);
+    n += rows.length;
+    last = rows.at(-1)[":id"];
+    if (rows.length < PAGE) break;
+  }
+  return n;
+}
+// Keep :id and :updated_at (row order, merging); drop Socrata's other system fields.
+const slim = (r) => { delete r[":created_at"]; delete r[":version"]; return r; };
+const md5 = (b) => crypto.createHash("md5").update(b).digest("hex");
+const keyOf = (row, cols) => cols.map((c) => normKey(row[c])).join("|");
+
+async function putShards(ds, name, lo, hi, shards, existing) {
+  let put = 0;
+  for (let i = lo; i < hi; i++) {
+    const obj = shards[i] || {};
+    for (const k in obj) obj[k].sort((a, b) => (a[":id"] < b[":id"] ? -1 : 1));
+    const gz = zlib.gzipSync(JSON.stringify(obj), { level: 9 });
+    const p = shardPath(ds, name, i);
+    if (existing.get(p) === md5(gz)) continue;
+    await r2.put(p, gz, "application/gzip");
+    put++;
+  }
+  return put;
+}
+
+async function fullSync(ds, keys, prev) {
+  const file = path.join(WORK, ds + ".ndjson");
+  const out = fs.createWriteStream(file);
+  let bytes = 0, got = 0;
+  const n = await download(ds, null, async (rows) => {
+    let s = "";
+    for (const r of rows) { const l = JSON.stringify(slim(r)); bytes += l.length; s += l + "\n"; }
+    if (!out.write(s)) await new Promise((r) => out.once("drain", r));
+    got += rows.length; if (got % 500000 < PAGE) log(ds, "downloaded", got);
+  });
+  await new Promise((r) => out.end(r));
+  const shardCounts = {};
+  let puts = 0;
+  for (const [name, cols] of Object.entries(keys)) {
+    const N = Math.min(MAX_SHARDS, 2 ** Math.max(0, Math.ceil(Math.log2(Math.max(1, bytes / TARGET_SHARD_BYTES)))));
+    shardCounts[name] = N;
+    // Group in passes of up to 256 shards so memory stays near 512 MB however big the dataset.
+    const existing = new Map((await r2.list(`${MIRROR_PREFIX}/${ds}/${name}/`)).map((o) => [o.key, o.etag]));
+    for (let lo = 0; lo < N; lo += 256) {
+      const hi = Math.min(N, lo + 256), shards = {};
+      const rl = readline.createInterface({ input: fs.createReadStream(file), crlfDelay: Infinity });
+      for await (const line of rl) {
+        if (!line) continue;
+        const row = JSON.parse(line), k = keyOf(row, cols), i = shardOf(k, N);
+        if (i < lo || i >= hi) continue;
+        ((shards[i] ??= {})[k] ??= []).push(row);
+      }
+      puts += await putShards(ds, name, lo, hi, shards, existing);
+    }
+    // Shards left over from a larger shard count would never be read; remove them.
+    for (const p of existing.keys()) { const i = +p.match(/(\d+)\.json\.gz$/)[1]; if (i >= N) await r2.del(p); }
+    log(ds, name, N, "shards");
+  }
+  fs.rmSync(file, { force: true });
+  return { rows: n, bytes, shards: shardCounts, puts, mode: "full" };
+}
+
+async function incremental(ds, keys, prev, since) {
+  const changed = [];
+  const n = await download(ds, `:updated_at > '${since}'`, async (rows) => { for (const r of rows) changed.push(slim(r)); });
+  let puts = 0;
+  for (const [name, cols] of Object.entries(keys)) {
+    const N = prev.shards[name], by = new Map();
+    for (const r of changed) { const k = keyOf(r, cols), i = shardOf(k, N); if (!by.has(i)) by.set(i, []); by.get(i).push([k, r]); }
+    const ids = [...by.keys()];
+    for (let j = 0; j < ids.length; j += 16) {
+      await Promise.all(ids.slice(j, j + 16).map(async (i) => {
+        const p = shardPath(ds, name, i), b = await r2.get(p);
+        const obj = b ? JSON.parse(zlib.gunzipSync(b)) : {};
+        const upd = new Set(by.get(i).map(([, r]) => r[":id"]));
+        for (const k in obj) { obj[k] = obj[k].filter((r) => !upd.has(r[":id"])); if (!obj[k].length) delete obj[k]; }
+        for (const [k, r] of by.get(i)) (obj[k] ??= []).push(r);
+        for (const k in obj) obj[k].sort((a, b) => (a[":id"] < b[":id"] ? -1 : 1));
+        await r2.put(p, zlib.gzipSync(JSON.stringify(obj), { level: 9 }), "application/gzip");
+        puts++;
+      }));
+    }
+  }
+  return { ...prev, changed: n, puts, mode: "incremental" };
+}
+
+const prevBuf = await r2.get(`${MIRROR_PREFIX}/manifest.json`);
+const prev = prevBuf ? JSON.parse(String(prevBuf)) : { datasets: {} };
+const manifest = { syncedAt: null, startedAt: new Date().toISOString(), datasets: { ...prev.datasets } };
+const started = new Date(Date.now() - 2 * 3600e3).toISOString().slice(0, 19); // a 2 h overlap covers clock skew and slow city updates
+// Three datasets at a time (the city's API answers each download at about 1.5 MB/s with a token).
+const queue = Object.entries(MIRROR_DATASETS).filter(([ds]) => !ONLY || ONLY.includes(ds));
+const CONC = +(process.env.MIRROR_CONCURRENCY || 3);
+await Promise.all(Array.from({ length: CONC }, async () => { for (let job; (job = queue.shift()); ) await syncOne(...job); }));
+async function syncOne(ds, keys) {
+  const t0 = Date.now(), old = prev.datasets[ds];
+  try {
+    const meta = await getJSON(`${SODA}/api/views/${ds}.json`);
+    const types = Object.fromEntries(meta.columns.map((c) => [c.fieldName, c.dataTypeName]));
+    const total = await count(ds);
+    const sameKeys = old && JSON.stringify(Object.keys(old.shards || {})) === JSON.stringify(Object.keys(keys));
+    // Small datasets (under 500k rows, a few minutes) are copied whole every night, which also drops rows the city
+    // deleted (DOB NOW elevator jobs lost 1,400 rows overnight on 2026-12-05).
+    let mode = FULL || !old?.complete || !sameKeys || total < 500000 ? "full" : "incremental";
+    let since = old?.from;
+    if (mode === "incremental") {
+      const ch = await count(ds, `:updated_at > '${since}'`);
+      // Republished (the city rewrites every row daily: BIS permits and jobs, DOB complaints, electrical): merging
+      // would rewrite every shard anyway. With HEAVY=weekly (a private repo's Actions minutes) the big ones are only
+      // refreshed on the weekly full run; their copy stays usable meanwhile (lib/mirror.js MAX_DATASET_AGE_H).
+      if (ch > 0.25 * total) mode = HEAVY_WEEKLY && total > 1500000 ? "skip" : "full";
+    }
+    if (mode === "skip") { log(ds, "skipped (republished; refreshed weekly)"); return; }
+    const res = mode === "full" ? await fullSync(ds, keys, old) : await incremental(ds, keys, old, since);
+    // Complete when the copy has every row the city reports now (a few may land mid-download; the next run merges them).
+    const after = await count(ds);
+    const have = mode === "full" ? res.rows : null;
+    const complete = mode === "full" ? Math.abs(after - have) <= Math.max(50, 0.001 * after) : true;
+    manifest.datasets[ds] = { ...res, types, cityRows: after, complete, from: started, at: new Date().toISOString(), cityUpdatedAt: meta.rowsUpdatedAt, ms: Date.now() - t0 };
+    log(ds, mode, complete ? "ok" : `INCOMPLETE (have ${have}, city ${after})`, JSON.stringify({ rows: res.rows, changed: res.changed, puts: res.puts, s: Math.round((Date.now() - t0) / 1000) }));
+  } catch (e) {
+    log(ds, "FAILED", e.message);
+    manifest.datasets[ds] = { ...(old || {}), complete: false, error: String(e.message).slice(0, 200), at: new Date().toISOString() };
+  }
+}
+// Re-read before writing, so runs over different --only sets (in parallel) don't drop each other's datasets.
+const latestBuf = await r2.get(`${MIRROR_PREFIX}/manifest.json`);
+const latest = latestBuf ? JSON.parse(String(latestBuf)) : { datasets: {} };
+// (Every dataset the latest manifest has, not just this run's list: a run started before a dataset was added to
+// lib/mirror.js would otherwise drop it, as on 2026-12-05.)
+for (const ds of Object.keys(latest.datasets || {})) if (ONLY && !ONLY.includes(ds)) manifest.datasets[ds] = latest.datasets[ds];
+manifest.syncedAt = new Date().toISOString();
+manifest.complete = Object.keys(MIRROR_DATASETS).every((d) => manifest.datasets[d]?.complete);
+await r2.put(`${MIRROR_PREFIX}/manifest.json`, JSON.stringify(manifest), "application/json");
+const bad = Object.keys(MIRROR_DATASETS).filter((d) => !manifest.datasets[d]?.complete);
+log("manifest written;", bad.length ? `not complete: ${bad.join(", ")}` : "all datasets complete");
+fs.rmSync(WORK, { recursive: true, force: true });
+process.exit(bad.length ? 1 : 0);
