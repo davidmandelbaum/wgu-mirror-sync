@@ -174,7 +174,10 @@ async function syncOne(ds, keys) {
     // Small datasets (under 500k rows, a few minutes) are copied whole every night, which also drops rows the city
     // deleted (DOB NOW elevator jobs lost 1,400 rows overnight on 2026-12-05).
     // After a hold, a full copy: rows the city dropped and restored may keep their old :updated_at.
-    let mode = FULL || !old?.complete || old?.held || !sameKeys || total < 500000 ? "full" : "incremental";
+    // Also full when the city's count has grown well past the copy's: rows restored after an outage (the 2026-12-05 DOB NOW
+    // loss was copied before the hold existed) can keep their old :updated_at, so an incremental run would never fetch them.
+    const grew = old?.rows && total > 1.05 * old.rows;
+    let mode = FULL || !old?.complete || old?.held || grew || !sameKeys || total < 500000 ? "full" : "incremental";
     let since = old?.from;
     if (mode === "incremental") {
       const ch = await count(ds, `:updated_at > '${since}'`);
