@@ -22,6 +22,10 @@ const SODA = "https://data.cityofnewyork.us";
 const args = process.argv.slice(2);
 const FULL = args.includes("--full");
 const HEAVY_WEEKLY = (process.env.MIRROR_HEAVY || "nightly") === "weekly";
+// A city count this far below the last copy holds the copy instead of replacing it (see syncOne); --accept-drop
+// w9ak-ipjd,... takes a real deletion.
+const MAX_DROP = +(process.env.MIRROR_MAX_DROP || 0.1);
+const ACCEPT_DROP = args.includes("--accept-drop") ? args[args.indexOf("--accept-drop") + 1].split(",") : [];
 const ONLY = args.includes("--only") ? args[args.indexOf("--only") + 1].split(",") : null;
 const WORK = args.includes("--work") ? args[args.indexOf("--work") + 1] : fs.mkdtempSync(path.join(os.tmpdir(), "wgu-mirror-"));
 fs.mkdirSync(WORK, { recursive: true });
@@ -157,10 +161,20 @@ async function syncOne(ds, keys) {
     const meta = await getJSON(`${SODA}/api/views/${ds}.json`);
     const types = Object.fromEntries(meta.columns.map((c) => [c.fieldName, c.dataTypeName]));
     const total = await count(ds);
+    // Hold the last good copy when the city's row count drops sharply: 2026-12-05 DOB NOW filings lost the Bronx, Staten
+    // Island and most of Queens (991,628 rows to 694,916) and a full sync copied the loss; on 2026-11-15 the same dataset
+    // lost most rows too. The site keeps serving the held copy, dated, until the city's count comes back.
+    const base = old?.held?.copyRows ?? old?.cityRows ?? old?.rows;
+    if (old?.complete && base && total < (1 - MAX_DROP) * base && !ACCEPT_DROP.includes(ds)) {
+      manifest.datasets[ds] = { ...old, held: { since: old.held?.since || new Date().toISOString(), copyRows: base, cityRows: total, checkedAt: new Date().toISOString() } };
+      log(ds, "HELD", `city has ${total} rows, the copy ${base}: keeping the copy from ${old.at}`);
+      return;
+    }
     const sameKeys = old && JSON.stringify(Object.keys(old.shards || {})) === JSON.stringify(Object.keys(keys));
     // Small datasets (under 500k rows, a few minutes) are copied whole every night, which also drops rows the city
     // deleted (DOB NOW elevator jobs lost 1,400 rows overnight on 2026-12-05).
-    let mode = FULL || !old?.complete || !sameKeys || total < 500000 ? "full" : "incremental";
+    // After a hold, a full copy: rows the city dropped and restored may keep their old :updated_at.
+    let mode = FULL || !old?.complete || old?.held || !sameKeys || total < 500000 ? "full" : "incremental";
     let since = old?.from;
     if (mode === "incremental") {
       const ch = await count(ds, `:updated_at > '${since}'`);
