@@ -4,6 +4,9 @@ name: mirror-sync
 on:
   schedule:
     - cron: "15 8 * * *"   # 3:15 AM New York (EST): merges rows changed since the last run
+    # Backup (2026-12-07): GitHub sometimes starts scheduled runs hours late or drops them. This one syncs only when the
+    # last finished run is more than 20 hours old; queued behind a running sync (concurrency below), it then finds it fresh.
+    - cron: "15 13 * * *"  # 8:15 AM New York (EST)
   workflow_dispatch:
     inputs:
       full:
@@ -43,6 +46,8 @@ jobs:
         run: |
           FULL=""
           if [ "${{ github.event.inputs.full }}" = "true" ] || [ "$(date -u +%u)" = "7" ]; then FULL="--full"; fi
+          STALE=""
+          if [ "${{ github.event.schedule }}" = "15 13 * * *" ]; then STALE="--if-stale 20"; fi
           ONLY=""
           if [ -n "$ONLY_IN" ]; then ONLY="--only $(printf %s "$ONLY_IN" | tr -cd 'a-z0-9,-')"; fi
-          node --max-old-space-size=5120 scripts/mirror-sync.mjs $FULL $ONLY --work "$RUNNER_TEMP/mirror"
+          node --max-old-space-size=5120 scripts/mirror-sync.mjs $FULL $ONLY $STALE --work "$RUNNER_TEMP/mirror"

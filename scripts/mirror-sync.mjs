@@ -16,7 +16,7 @@ import zlib from "node:zlib";
 import crypto from "node:crypto";
 import readline from "node:readline";
 import { r2Client } from "../lib/r2.js";
-import { MIRROR_DATASETS, MIRROR_PREFIX, normKey, shardOf, shardPath } from "../lib/mirror.js";
+import { MIRROR_DATASETS, MIRROR_PREFIX, normKey, shardOf, shardPath, BORO_COUNT, normBoro } from "../lib/mirror.js";
 
 const SODA = "https://data.cityofnewyork.us";
 const args = process.argv.slice(2);
@@ -90,9 +90,12 @@ async function fullSync(ds, keys, prev) {
   const file = path.join(WORK, ds + ".ndjson");
   const out = fs.createWriteStream(file);
   let bytes = 0, got = 0;
+  // Per-borough row counts (2026-12-07): the site compares a pair's copies to show a borough the city dropped before
+  // this copy was taken (lib/health.js copyGaps).
+  const bcol = BORO_COUNT[ds], boroRows = bcol ? {} : undefined;
   const n = await download(ds, null, async (rows) => {
     let s = "";
-    for (const r of rows) { const l = JSON.stringify(slim(r)); bytes += l.length; s += l + "\n"; }
+    for (const r of rows) { if (bcol) { const b = normBoro(r[bcol]) || "?"; boroRows[b] = (boroRows[b] || 0) + 1; } const l = JSON.stringify(slim(r)); bytes += l.length; s += l + "\n"; }
     if (!out.write(s)) await new Promise((r) => out.once("drain", r));
     got += rows.length; if (got % 500000 < PAGE) log(ds, "downloaded", got);
   });
@@ -120,7 +123,7 @@ async function fullSync(ds, keys, prev) {
     log(ds, name, N, "shards");
   }
   fs.rmSync(file, { force: true });
-  return { rows: n, bytes, shards: shardCounts, puts, mode: "full" };
+  return { rows: n, bytes, shards: shardCounts, puts, mode: "full", ...(boroRows ? { boroRows } : {}) };
 }
 
 async function incremental(ds, keys, prev, since) {
@@ -149,6 +152,13 @@ async function incremental(ds, keys, prev, since) {
 
 const prevBuf = await r2.get(`${MIRROR_PREFIX}/manifest.json`);
 const prev = prevBuf ? JSON.parse(String(prevBuf)) : { datasets: {} };
+// --if-stale H (the workflow's backup schedule, 2026-12-07): GitHub started the 3:15 AM run 9 hours late on 2026-12-06,
+// so a second daily trigger runs only when the last finished run is older than H hours (or never finished).
+if (args.includes("--if-stale")) {
+  const h = +args[args.indexOf("--if-stale") + 1] || 20, age = prev.syncedAt ? (Date.now() - Date.parse(prev.syncedAt)) / 3600e3 : Infinity;
+  if (age < h) { console.log(`last run finished ${age.toFixed(1)} h ago (under ${h} h): nothing to do`); process.exit(0); }
+  console.log(`last run finished ${Number.isFinite(age) ? age.toFixed(1) + " h" : "never"} ago: running the backup sync`);
+}
 const manifest = { syncedAt: null, startedAt: new Date().toISOString(), datasets: { ...prev.datasets } };
 const started = new Date(Date.now() - 2 * 3600e3).toISOString().slice(0, 19); // a 2 h overlap covers clock skew and slow city updates
 // Three datasets at a time (the city's API answers each download at about 1.5 MB/s with a token).
@@ -203,7 +213,7 @@ async function syncOne(ds, keys) {
     const stillShort = !!(base && after < (1 - MAX_DROP) * base);
     const shortInfo = stillShort ? { short: { since: old?.short?.since || new Date().toISOString(), goodRows: base, cityRows: after } } : { short: undefined };
     if (stillShort) log(ds, "SHORT", `city has ${after} rows, last good count ${base}: copied (no good copy to hold); the site warns`);
-    manifest.datasets[ds] = { ...res, held: undefined, types, cityRows: after, goodRows: stillShort ? base : after, ...shortInfo, complete, from: started, at: new Date().toISOString(), cityUpdatedAt: meta.rowsUpdatedAt, ms: Date.now() - t0 };
+    manifest.datasets[ds] = { ...res, boroRows: res.boroRows ?? old?.boroRows, held: undefined, types, cityRows: after, goodRows: stillShort ? base : after, ...shortInfo, complete, from: started, at: new Date().toISOString(), cityUpdatedAt: meta.rowsUpdatedAt, ms: Date.now() - t0 };
     log(ds, mode, complete ? "ok" : `INCOMPLETE (have ${have}, city ${after})`, JSON.stringify({ rows: res.rows, changed: res.changed, puts: res.puts, s: Math.round((Date.now() - t0) / 1000) }));
   } catch (e) {
     log(ds, "FAILED", e.message);
