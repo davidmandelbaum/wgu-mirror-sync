@@ -18,7 +18,7 @@ import readline from "node:readline";
 import { r2Client } from "../lib/r2.js";
 import { MIRROR_DATASETS, MIRROR_PREFIX, normKey, shardOf, shardPath, BORO_COUNT, normBoro } from "../lib/mirror.js";
 
-const SODA = "https://data.cityofnewyork.us";
+const SODA = process.env.MIRROR_TEST_SODA || "https://data.cityofnewyork.us"; // test override: a server that fails
 const args = process.argv.slice(2);
 const FULL = args.includes("--full");
 const HEAVY_WEEKLY = (process.env.MIRROR_HEAVY || "nightly") === "weekly";
@@ -80,6 +80,7 @@ async function putShards(ds, name, lo, hi, shards, existing) {
     const gz = zlib.gzipSync(JSON.stringify(obj), { level: 9 });
     const p = shardPath(ds, name, i);
     if (existing.get(p) === md5(gz)) continue;
+    wrote.add(ds);
     await r2.put(p, gz, "application/gzip");
     put++;
   }
@@ -142,6 +143,7 @@ async function incremental(ds, keys, prev, since) {
         for (const k in obj) { obj[k] = obj[k].filter((r) => !upd.has(r[":id"])); if (!obj[k].length) delete obj[k]; }
         for (const [k, r] of by.get(i)) (obj[k] ??= []).push(r);
         for (const k in obj) obj[k].sort((a, b) => (a[":id"] < b[":id"] ? -1 : 1));
+        wrote.add(ds);
         await r2.put(p, zlib.gzipSync(JSON.stringify(obj), { level: 9 }), "application/gzip");
         puts++;
       }));
@@ -164,8 +166,20 @@ const started = new Date(Date.now() - 2 * 3600e3).toISOString().slice(0, 19); //
 // Three datasets at a time (the city's API answers each download at about 1.5 MB/s with a token).
 const queue = Object.entries(MIRROR_DATASETS).filter(([ds]) => !ONLY || ONLY.includes(ds));
 const CONC = +(process.env.MIRROR_CONCURRENCY || 3);
+// Datasets whose copy has been written to this run (a failure after that leaves a half-written copy).
+const wrote = new Set();
+// Failures the city's servers or Cloudflare cause, which clear on their own (2026-12-07: DOB after-hours variances got
+// 503s for minutes and failed the run, so GitHub emailed David about something nobody could act on).
+const TRANSIENT = /\b50[0234]\b|service-unavailable|InternalError|timed? ?out|aborted|ECONNRESET|ETIMEDOUT|fetch failed|socket|other side closed/i;
+const retry = [], failures = new Map(); // this run's failures: dataset -> { message, transient }
 await Promise.all(Array.from({ length: CONC }, async () => { for (let job; (job = queue.shift()); ) await syncOne(...job); }));
-async function syncOne(ds, keys) {
+// One more try, a few minutes later, for datasets that failed on a passing error before anything was written.
+if (retry.length) {
+  log("retrying shortly:", retry.map(([ds]) => ds).join(", "));
+  await new Promise((r) => setTimeout(r, +(process.env.MIRROR_RETRY_MS || 180000)));
+  for (const job of retry.splice(0)) await syncOne(...job, true);
+}
+async function syncOne(ds, keys, isRetry = false) {
   const t0 = Date.now(), old = prev.datasets[ds];
   try {
     const meta = await getJSON(`${SODA}/api/views/${ds}.json`);
@@ -184,6 +198,7 @@ async function syncOne(ds, keys) {
     if (drop && old?.complete && (old.held || (old.rows ?? 0) >= (1 - MAX_DROP) * base)) {
       manifest.datasets[ds] = { ...old, goodRows: base, held: { since: old.held?.since || new Date().toISOString(), copyRows: old.held?.copyRows ?? old.rows ?? base, cityRows: total, checkedAt: new Date().toISOString() } };
       log(ds, "HELD", `city has ${total} rows, the copy ${base}: keeping the copy from ${old.at}`);
+      failures.delete(ds);
       return;
     }
     const sameKeys = old && JSON.stringify(Object.keys(old.shards || {})) === JSON.stringify(Object.keys(keys));
@@ -213,11 +228,22 @@ async function syncOne(ds, keys) {
     const stillShort = !!(base && after < (1 - MAX_DROP) * base);
     const shortInfo = stillShort ? { short: { since: old?.short?.since || new Date().toISOString(), goodRows: base, cityRows: after } } : { short: undefined };
     if (stillShort) log(ds, "SHORT", `city has ${after} rows, last good count ${base}: copied (no good copy to hold); the site warns`);
-    manifest.datasets[ds] = { ...res, boroRows: res.boroRows ?? old?.boroRows, held: undefined, types, cityRows: after, goodRows: stillShort ? base : after, ...shortInfo, complete, from: started, at: new Date().toISOString(), cityUpdatedAt: meta.rowsUpdatedAt, ms: Date.now() - t0 };
+    failures.delete(ds); // a retry that worked
+    manifest.datasets[ds] = { ...res, error: undefined, transient: undefined, lastError: undefined, boroRows: res.boroRows ?? old?.boroRows, held: undefined, types, cityRows: after, goodRows: stillShort ? base : after, ...shortInfo, complete, from: started, at: new Date().toISOString(), cityUpdatedAt: meta.rowsUpdatedAt, ms: Date.now() - t0 };
     log(ds, mode, complete ? "ok" : `INCOMPLETE (have ${have}, city ${after})`, JSON.stringify({ rows: res.rows, changed: res.changed, puts: res.puts, s: Math.round((Date.now() - t0) / 1000) }));
   } catch (e) {
-    log(ds, "FAILED", e.message);
-    manifest.datasets[ds] = { ...(old || {}), goodRows: old?.goodRows ?? (old?.complete ? old.rows : undefined), complete: false, error: String(e.message).slice(0, 200), at: new Date().toISOString() };
+    const msg = String(e.message).slice(0, 200), transient = TRANSIENT.test(msg);
+    // Nothing written yet: the last copy is untouched, so it stays in use (dated as before) and the error is only noted.
+    if (!wrote.has(ds) && old?.complete) {
+      log(ds, "FAILED before writing; keeping the copy from", old.at, "-", msg);
+      manifest.datasets[ds] = { ...old, lastError: { at: new Date().toISOString(), message: msg, transient } };
+    } else {
+      log(ds, "FAILED", msg);
+      manifest.datasets[ds] = { ...(old || {}), goodRows: old?.goodRows ?? (old?.complete ? old.rows : undefined), complete: false, error: msg, transient, at: new Date().toISOString() };
+    }
+    failures.set(ds, { message: msg, transient });
+    if (transient && !isRetry && !wrote.has(ds)) retry.push([ds, keys]);
+    wrote.delete(ds);
   }
 }
 // Re-read before writing, so runs over different --only sets (in parallel) don't drop each other's datasets.
@@ -232,4 +258,9 @@ await r2.put(`${MIRROR_PREFIX}/manifest.json`, JSON.stringify(manifest), "applic
 const bad = Object.keys(MIRROR_DATASETS).filter((d) => !manifest.datasets[d]?.complete);
 log("manifest written;", bad.length ? `not complete: ${bad.join(", ")}` : "all datasets complete");
 fs.rmSync(WORK, { recursive: true, force: true });
-process.exit(bad.length ? 1 : 0);
+// The run fails (and GitHub emails David) only for errors that need someone: a code bug, a revoked key, a refused
+// request. Passing city or Cloudflare errors are only warnings; the health check reports any copy left unusable.
+for (const [d, v] of failures) console.log(`::warning::${d}: ${v.message.replace(/[\r\n]/g, " ")}`);
+const needsSomeone = [...failures].filter(([, v]) => !v.transient);
+if (needsSomeone.length) log("FAILED (not a passing city or Cloudflare error):", needsSomeone.map(([d]) => d).join(", "));
+process.exit(needsSomeone.length ? 1 : 0);
