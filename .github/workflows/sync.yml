@@ -2,11 +2,13 @@
 # Code is copied from ~/Projects/whats-going-up by its scripts/mirror-repo.sh; edit it there, not here.
 name: mirror-sync
 on:
+  # The nightly run is started by Vercel Cron at 3:15 AM New York (whats-going-up lib/kicksync.js, workflow_dispatch with
+  # stale=12). GitHub's own schedule started 1 of its first 3 runs, 9 hours late (2026-12-06/07), so both schedules below
+  # are backups: each syncs only when the last finished run is older than the hours given, and one queued behind a running
+  # sync (concurrency below) then finds it fresh and stops.
   schedule:
-    - cron: "15 8 * * *"   # 3:15 AM New York (EST): merges rows changed since the last run
-    # Backup (2026-12-07): GitHub sometimes starts scheduled runs hours late or drops them. This one syncs only when the
-    # last finished run is more than 20 hours old; queued behind a running sync (concurrency below), it then finds it fresh.
-    - cron: "15 13 * * *"  # 8:15 AM New York (EST)
+    - cron: "15 8 * * *"   # 3:15 AM New York (EST); skips if a run finished in the last 12 hours
+    - cron: "15 13 * * *"  # 8:15 AM New York (EST); skips if a run finished in the last 20 hours
   workflow_dispatch:
     inputs:
       full:
@@ -15,6 +17,10 @@ on:
         default: false
       only:
         description: "Only these datasets (comma-separated ids); blank for all"
+        type: string
+        default: ""
+      stale:
+        description: "Skip if a run finished within this many hours; blank to always run"
         type: string
         default: ""
 # One run at a time: a late scheduled run overlapping a manual one overwrote a dataset's copy on 2026-12-06. A new run waits
@@ -42,12 +48,16 @@ jobs:
           # every night (public repo: no Actions minute limit).
           MIRROR_HEAVY: nightly
           ONLY_IN: ${{ github.event.inputs.only }}
+          STALE_IN: ${{ github.event.inputs.stale }}
         # Sundays (and a manual run with "full") download everything, which also drops rows the city deleted.
         run: |
           FULL=""
           if [ "${{ github.event.inputs.full }}" = "true" ] || [ "$(date -u +%u)" = "7" ]; then FULL="--full"; fi
           STALE=""
+          if [ "${{ github.event.schedule }}" = "15 8 * * *" ]; then STALE="--if-stale 12"; fi
           if [ "${{ github.event.schedule }}" = "15 13 * * *" ]; then STALE="--if-stale 20"; fi
+          H="$(printf %s "$STALE_IN" | tr -cd '0-9')"
+          if [ -n "$H" ]; then STALE="--if-stale $H"; fi
           ONLY=""
           if [ -n "$ONLY_IN" ]; then ONLY="--only $(printf %s "$ONLY_IN" | tr -cd 'a-z0-9,-')"; fi
           node --max-old-space-size=5120 scripts/mirror-sync.mjs $FULL $ONLY $STALE --work "$RUNNER_TEMP/mirror"
