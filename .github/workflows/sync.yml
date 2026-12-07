@@ -38,10 +38,11 @@ jobs:
           # The four big datasets the city rewrites daily (BIS permits/jobs, DOB complaints, electrical) are copied in full
           # every night (public repo: no Actions minute limit).
           MIRROR_HEAVY: nightly
+          ONLY_IN: ${{ github.event.inputs.only }}
         # Sundays (and a manual run with "full") download everything, which also drops rows the city deleted.
         run: |
           FULL=""
           if [ "${{ github.event.inputs.full }}" = "true" ] || [ "$(date -u +%u)" = "7" ]; then FULL="--full"; fi
           ONLY=""
-          if [ -n "${{ github.event.inputs.only }}" ]; then ONLY="--only ${{ github.event.inputs.only }}"; fi
+          if [ -n "$ONLY_IN" ]; then ONLY="--only $(printf %s "$ONLY_IN" | tr -cd 'a-z0-9,-')"; fi
           node --max-old-space-size=5120 scripts/mirror-sync.mjs $FULL $ONLY --work "$RUNNER_TEMP/mirror"
