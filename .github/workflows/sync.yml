@@ -10,6 +10,15 @@ on:
         description: "Download every dataset in full"
         type: boolean
         default: false
+      only:
+        description: "Only these datasets (comma-separated ids); blank for all"
+        type: string
+        default: ""
+# One run at a time: a late scheduled run overlapping a manual one overwrote a dataset's copy on 2026-12-06. A new run waits
+# for the running one to finish (it isn't cancelled: a half-written copy is worse than a late one).
+concurrency:
+  group: mirror-sync
+  cancel-in-progress: false
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -33,4 +42,6 @@ jobs:
         run: |
           FULL=""
           if [ "${{ github.event.inputs.full }}" = "true" ] || [ "$(date -u +%u)" = "7" ]; then FULL="--full"; fi
-          node --max-old-space-size=5120 scripts/mirror-sync.mjs $FULL --work "$RUNNER_TEMP/mirror"
+          ONLY=""
+          if [ -n "${{ github.event.inputs.only }}" ]; then ONLY="--only ${{ github.event.inputs.only }}"; fi
+          node --max-old-space-size=5120 scripts/mirror-sync.mjs $FULL $ONLY --work "$RUNNER_TEMP/mirror"
