@@ -164,9 +164,15 @@ async function syncOne(ds, keys) {
     // Hold the last good copy when the city's row count drops sharply: 2026-12-05 DOB NOW filings lost the Bronx, Staten
     // Island and most of Queens (991,628 rows to 694,916) and a full sync copied the loss; on 2026-11-15 the same dataset
     // lost most rows too. The site keeps serving the held copy, dated, until the city's count comes back.
-    const base = old?.held?.copyRows ?? old?.cityRows ?? old?.rows;
-    if (old?.complete && base && total < (1 - MAX_DROP) * base && !ACCEPT_DROP.includes(ds)) {
-      manifest.datasets[ds] = { ...old, held: { since: old.held?.since || new Date().toISOString(), copyRows: base, cityRows: total, checkedAt: new Date().toISOString() } };
+    // goodRows is the last count that wasn't a drop, kept through failed and short runs: on 2026-12-06 a half-written run
+    // marked DOB complaints incomplete, the city then dropped it from 3,162,506 rows to 1,255,993, and with no complete copy
+    // to hold the next run copied the loss without any record that it was one.
+    const accept = ACCEPT_DROP.includes(ds);
+    const base = accept ? null : old?.goodRows ?? old?.held?.copyRows ?? old?.cityRows ?? old?.rows;
+    const drop = !!(base && total < (1 - MAX_DROP) * base);
+    // Hold only a copy that is itself good (near the good count); a copy that already lost rows can't be held.
+    if (drop && old?.complete && (old.held || (old.rows ?? 0) >= (1 - MAX_DROP) * base)) {
+      manifest.datasets[ds] = { ...old, goodRows: base, held: { since: old.held?.since || new Date().toISOString(), copyRows: old.held?.copyRows ?? old.rows ?? base, cityRows: total, checkedAt: new Date().toISOString() } };
       log(ds, "HELD", `city has ${total} rows, the copy ${base}: keeping the copy from ${old.at}`);
       return;
     }
@@ -192,11 +198,16 @@ async function syncOne(ds, keys) {
     const after = await count(ds);
     const have = mode === "full" ? res.rows : null;
     const complete = mode === "full" ? Math.abs(after - have) <= Math.max(50, 0.001 * after) : true;
-    manifest.datasets[ds] = { ...res, types, cityRows: after, complete, from: started, at: new Date().toISOString(), cityUpdatedAt: meta.rowsUpdatedAt, ms: Date.now() - t0 };
+    // Short: the city's count is still well below the good count and there was no good copy to hold. The site warns
+    // (lib/health.js manifestNotices); the good count stays until the city's count comes back near it.
+    const stillShort = !!(base && after < (1 - MAX_DROP) * base);
+    const shortInfo = stillShort ? { short: { since: old?.short?.since || new Date().toISOString(), goodRows: base, cityRows: after } } : { short: undefined };
+    if (stillShort) log(ds, "SHORT", `city has ${after} rows, last good count ${base}: copied (no good copy to hold); the site warns`);
+    manifest.datasets[ds] = { ...res, held: undefined, types, cityRows: after, goodRows: stillShort ? base : after, ...shortInfo, complete, from: started, at: new Date().toISOString(), cityUpdatedAt: meta.rowsUpdatedAt, ms: Date.now() - t0 };
     log(ds, mode, complete ? "ok" : `INCOMPLETE (have ${have}, city ${after})`, JSON.stringify({ rows: res.rows, changed: res.changed, puts: res.puts, s: Math.round((Date.now() - t0) / 1000) }));
   } catch (e) {
     log(ds, "FAILED", e.message);
-    manifest.datasets[ds] = { ...(old || {}), complete: false, error: String(e.message).slice(0, 200), at: new Date().toISOString() };
+    manifest.datasets[ds] = { ...(old || {}), goodRows: old?.goodRows ?? (old?.complete ? old.rows : undefined), complete: false, error: String(e.message).slice(0, 200), at: new Date().toISOString() };
   }
 }
 // Re-read before writing, so runs over different --only sets (in parallel) don't drop each other's datasets.
