@@ -173,14 +173,17 @@ const wrote = new Set();
 const TRANSIENT = /\b50[0234]\b|service-unavailable|InternalError|timed? ?out|aborted|ECONNRESET|ETIMEDOUT|fetch failed|socket|other side closed/i;
 const retry = [], failures = new Map(); // this run's failures: dataset -> { message, transient }
 await Promise.all(Array.from({ length: CONC }, async () => { for (let job; (job = queue.shift()); ) await syncOne(...job); }));
-// One more try, a few minutes later, for datasets that failed on a passing error before anything was written.
+// One more try, a few minutes later, for datasets that failed on a passing error. A half-written copy is included (since
+// 2026-12-29, when one stayed unusable for a day): it's copied again in full, and shards already written are skipped.
 if (retry.length) {
   log("retrying shortly:", retry.map(([ds]) => ds).join(", "));
   await new Promise((r) => setTimeout(r, +(process.env.MIRROR_RETRY_MS || 180000)));
   for (const job of retry.splice(0)) await syncOne(...job, true);
 }
 async function syncOne(ds, keys, isRetry = false) {
-  const t0 = Date.now(), old = prev.datasets[ds];
+  // A retry after a half-written copy starts from the failure's entry (complete: false), which forces a full copy and
+  // never holds the half-written one. After a failure before writing, that entry is the untouched old copy.
+  const t0 = Date.now(), old = isRetry ? manifest.datasets[ds] : prev.datasets[ds];
   try {
     const meta = await getJSON(`${SODA}/api/views/${ds}.json`);
     const types = Object.fromEntries(meta.columns.map((c) => [c.fieldName, c.dataTypeName]));
@@ -242,7 +245,7 @@ async function syncOne(ds, keys, isRetry = false) {
       manifest.datasets[ds] = { ...(old || {}), goodRows: old?.goodRows ?? (old?.complete ? old.rows : undefined), complete: false, error: msg, transient, at: new Date().toISOString() };
     }
     failures.set(ds, { message: msg, transient });
-    if (transient && !isRetry && !wrote.has(ds)) retry.push([ds, keys]);
+    if (transient && !isRetry) retry.push([ds, keys]);
     wrote.delete(ds);
   }
 }
